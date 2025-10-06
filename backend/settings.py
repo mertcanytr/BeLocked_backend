@@ -17,7 +17,7 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 SECRET_KEY = config("SECRET_KEY", default="insecure-fallback-key")
 DEBUG = config("DEBUG", cast=bool, default=False)
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = ['*']
 
 AUTHENTICATION_BACKENDS = [
     'api.authentication.PhoneBackend',

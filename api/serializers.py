@@ -5,34 +5,49 @@ from django.utils import timezone
 from django.conf import settings
 
 
+# 👤 Kullanıcı
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['id', 'username', 'first_name', 'last_name']
 
+
+# Arkadaş listesi için daha sade serializer
+class FriendSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['id', 'username']
+
+
+# 👥 Grup
 class GroupSerializer(serializers.ModelSerializer):
     creator = UserSerializer(read_only=True)
     members_count = serializers.SerializerMethodField()
     is_photo_time_active = serializers.SerializerMethodField()
     next_photo_time = serializers.SerializerMethodField()
-    
+    members = serializers.SerializerMethodField()  # ✅ eklendi
+
     class Meta:
         model = Group
         fields = [
             'id', 'name', 'creator',
             'photo_start_range', 'photo_end_range', 'photo_window_duration',
             'members_count', 'is_photo_time_active', 'next_photo_time',
-            'created_at'
+            'created_at', 'members'   # ✅ members alanı eklendi
         ]
-    
+
     def get_members_count(self, obj):
         return obj.members.count()
-    
+
     def get_is_photo_time_active(self, obj):
         return obj.is_photo_time_active()
-    
+
     def get_next_photo_time(self, obj):
         return obj.next_photo_time()
+
+    def get_members(self, obj):
+        memberships = GroupMembership.objects.filter(group=obj).select_related("user")
+        return [{'id': m.user.id, 'username': m.user.username, 'is_admin': m.is_admin} for m in memberships]
 
 
 class GroupCreateSerializer(serializers.ModelSerializer):
@@ -50,22 +65,23 @@ class GroupCreateSerializer(serializers.ModelSerializer):
         request = self.context['request']
         member_ids = validated_data.pop('member_ids', [])
         group = Group.objects.create(creator=request.user, **validated_data)
-        
+
         # creator admin olarak eklensin
         GroupMembership.objects.create(user=request.user, group=group, is_admin=True)
-        
+
         # diğer üyeler
         users = User.objects.filter(id__in=member_ids).exclude(id=request.user.id)
         GroupMembership.objects.bulk_create([GroupMembership(user=u, group=group) for u in users])
-        
+
         return group
+
 
 class PhotoSerializer(serializers.ModelSerializer):
     user = UserSerializer(read_only=True)
     reactions_count = serializers.SerializerMethodField()
     comments_count = serializers.SerializerMethodField()
     user_reaction = serializers.SerializerMethodField()
-    image_url = serializers.SerializerMethodField()  # ✅ eklendi
+    image_url = serializers.SerializerMethodField()
 
     class Meta:
         model = Photo
@@ -93,6 +109,7 @@ class PhotoSerializer(serializers.ModelSerializer):
             return request.build_absolute_uri(obj.image.url)
         return None
 
+
 class PhotoSessionSerializer(serializers.ModelSerializer):
     start_time_local = serializers.SerializerMethodField()
     end_time_local = serializers.SerializerMethodField()
@@ -107,7 +124,6 @@ class PhotoSessionSerializer(serializers.ModelSerializer):
 
     def get_end_time_local(self, obj):
         return timezone.localtime(obj.end_time).strftime("%Y-%m-%d %H:%M:%S")
-    
 
 
 class PhotoUploadSerializer(serializers.ModelSerializer):
@@ -120,11 +136,10 @@ class PhotoUploadSerializer(serializers.ModelSerializer):
         group = self.context['group']
         session = self.context.get('session')
 
-        # ✅ TEST MODE: saat kontrolünü bypass et
+        # TEST MODE bypass
         if getattr(settings, "TEST_MODE", False):
             return attrs
 
-        # Normal kontrol
         if not session or not session.is_session_active():
             raise serializers.ValidationError("Şu an bu grup için fotoğraf penceresi aktif değil.")
 
@@ -168,8 +183,8 @@ class InvitationSerializer(serializers.ModelSerializer):
     class Meta:
         model = GroupInvitation
         fields = ['id', 'group', 'inviter', 'invitee', 'status', 'created_at']
-        
-        
+
+
 class NotificationSerializer(serializers.ModelSerializer):
     related_group_name = serializers.CharField(source="related_group.name", read_only=True)
     related_photo_id = serializers.UUIDField(source="related_photo.id", read_only=True)
@@ -188,4 +203,9 @@ class NotificationSerializer(serializers.ModelSerializer):
             "is_read",
             "created_at",
         ]
-        
+
+# 👥 Arkadaşlık için (basit user serializer)
+class FriendSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['id', 'username']

@@ -4,16 +4,144 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 from django.contrib.auth.models import User
+from django.utils import timezone
 from .models import *
 from .serializers import *
 from .permissions import IsGroupMember, IsGroupAdmin, IsOwnerOrReadOnly
 from .utils import get_or_create_today_session
 from django.http import JsonResponse
 from rest_framework.authtoken.models import Token
-from django.db import IntegrityError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 
 
+def test_view(request):
+    return JsonResponse({'message': 'API çalışıyor!'})
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def api_overview(request):
+    api_urls = {
+        'message': 'Locket API çalışıyor!',
+        'endpoints': {
+            'Test': 'GET /api/test/',
+            'Admin': 'http://localhost:8000/admin/',
+            'Groups': '/api/groups/',
+            'Friends': '/api/friends/',
+            'Invitations': '/api/invitations/',
+        }
+    }
+    return Response(api_urls)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def test_api(request):
+    return Response({
+        'message': 'Database bağlantısı başarılı!',
+        'database_stats': {
+            'users_count': User.objects.count(),
+            'groups_count': Group.objects.count(),
+            'photos_count': Photo.objects.count(),
+            'sessions_count': PhotoSession.objects.count(),
+        },
+        'models_loaded': [
+            'UserProfile', 'Group', 'GroupMembership',
+            'PhotoSession', 'Photo', 'PhotoReaction',
+            'Comment', 'Notification', 'GroupInvitation'
+        ]
+    })
+    
+
+# ✅ GRUPLAR
+class GroupViewSet(viewsets.ModelViewSet):
+    queryset = Group.objects.all().select_related('creator')
+    serializer_class = GroupSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        # sadece üyesi olunan gruplar
+        return Group.objects.filter(groupmembership__user=self.request.user).distinct()
+
+    def get_serializer_class(self):
+        if self.action in ['create', 'update', 'partial_update']:
+            return GroupCreateSerializer
+        return GroupSerializer
+
+    def perform_create(self, serializer):
+        # grup oluşturulunca creator otomatik ekleniyor
+        group = serializer.save(creator=self.request.user)
+        GroupMembership.objects.get_or_create(group=group, user=self.request.user, defaults={"is_admin": True})
+
+    @action(detail=True, methods=['get'], permission_classes=[IsAuthenticated, IsGroupMember])
+    def members(self, request, pk=None):
+        group = self.get_object()
+        qs = GroupMembership.objects.filter(group=group).select_related('user')
+        data = [{'id': m.user.id, 'username': m.user.username, 'is_admin': m.is_admin} for m in qs]
+        return Response(data)
+
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated, IsGroupAdmin])
+    def invite(self, request, pk=None):
+        group = self.get_object()
+        user_id = request.data.get('user_id')
+        invitee = get_object_or_404(User, id=user_id)
+        inv, created = GroupInvitation.objects.get_or_create(
+            group=group, inviter=request.user, invitee=invitee
+        )
+        return Response({'status': inv.status})
+
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated, IsGroupMember])
+    def leave(self, request, pk=None):
+        group = self.get_object()
+        GroupMembership.objects.filter(group=group, user=request.user).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=['get'], permission_classes=[IsAuthenticated, IsGroupMember])
+    def today_session(self, request, pk=None):
+        group = self.get_object()
+        session = get_or_create_today_session(group)
+        return Response(PhotoSessionSerializer(session).data)
+
+
+# ✅ DAVETLER
+class InvitationViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = InvitationSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return GroupInvitation.objects.filter(invitee=self.request.user).select_related('group', 'inviter', 'invitee')
+
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated])
+    def respond(self, request, pk=None):
+        inv = self.get_object()
+        action_ = request.data.get('action')
+        if inv.invitee != request.user or inv.status != 'pending':
+            return Response(status=403)
+        if action_ == 'accept':
+            GroupMembership.objects.get_or_create(user=request.user, group=inv.group)
+            inv.status = 'accepted'
+        else:
+            inv.status = 'declined'
+        inv.responded_at = timezone.now()
+        inv.save(update_fields=['status', 'responded_at'])
+        return Response({'status': inv.status})
+
+
+# ✅ YENİ: Arkadaş endpointi
+class FriendViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = UserSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        # basit: tüm kullanıcıları getir (kendini çıkar)
+        return User.objects.exclude(id=self.request.user.id)
+
+
+# ✅ Kullanıcıları görmek için (opsiyonel)
+class UserViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = User.objects.all()
+    serializer_class = UserSerializer
+    permission_classes = [IsAuthenticated]
 def test_view(request):
     return JsonResponse({'message': 'API çalışıyor!'})
 
@@ -221,6 +349,7 @@ class NotificationViewSet(viewsets.ModelViewSet):
         return Response({'status': 'read'})
 
 
+# ✅ LOGIN / SIGNUP
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def phone_login(request):
@@ -260,10 +389,7 @@ def signup(request):
     try:
         with transaction.atomic():
             user = User.objects.create_user(username=username, password=password)
-
-            # Profili biz oluşturuyoruz
             profile = UserProfile.objects.create(user=user, phone=phone)
-
             token, created = Token.objects.get_or_create(user=user)
             return Response({"token": token.key, "username": user.username}, status=201)
 
